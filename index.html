@@ -291,7 +291,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.2";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.3";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -338,14 +338,41 @@ class RadarLink {
     try { return await Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`逾時（${name}）`)), ms); })]); }
     finally { clearTimeout(t); }
   }
+  // Bluefy on iPhone answered getPrimaryService(full UUID) with a bare "2" right after connecting.
+  // Try the other UUID forms, then list everything and pick it out; retry once in case the phone
+  // had not finished discovering the services yet. Every failure goes to the log.
+  async find(parent, kind, n){
+    const one = kind === "Service" ? "getPrimaryService" : "getCharacteristic";
+    const all = kind === "Service" ? "getPrimaryServices" : "getCharacteristics";
+    const hex = n.toString(16);
+    const tries = [["128位元", () => parent[one](uuid16(n))], ["數字", () => parent[one](n)],
+      ["大寫", () => parent[one](uuid16(n).toUpperCase())],
+      ["列出全部", async () => {
+        const list = await parent[all]();
+        this.onLog(`[App] ${kind} 清單：${list.map(x => x.uuid).join(", ") || "（空的）"}\n`, false);
+        const hit = list.find(x => String(x.uuid).toLowerCase().replace(/^0x/, "").includes(hex));
+        if (!hit) throw new Error(`清單裡沒有 ${hex}`);
+        return hit;
+      }]];
+    let last;
+    for (let round = 0; round < 2; round++) {
+      for (const [how, f] of tries) {
+        try { const r = await f(); if (round || how !== "128位元") this.onLog(`[App] ${hex} 用「${how}」找到\n`, false); return r; }
+        catch (e) { last = e; this.onLog(`[App] 找 ${hex}（${how}）失敗：${[e && e.name, e && e.message].filter(Boolean).join(" ") || e}\n`, false); }
+        if (!this.dev.gatt.connected) throw last;
+      }
+      await sleep(1000);
+    }
+    throw last;
+  }
   async open(){
     this.upAt = 0;
     let server, svc, nt;
     try {
       server = await this.step("藍牙連線", 12000, this.dev.gatt.connect());
-      svc = await this.step("尋找服務", 8000, server.getPrimaryService(SVC));
-      this.wr = await this.step("尋找特徵", 8000, svc.getCharacteristic(CH_WRITE));
-      nt = await this.step("尋找特徵", 8000, svc.getCharacteristic(CH_NOTIFY));
+      svc = await this.step("尋找服務", 15000, this.find(server, "Service", 0xae30));
+      this.wr = await this.step("尋找特徵", 10000, this.find(svc, "Characteristic", 0xae01));
+      nt = await this.step("尋找特徵", 10000, this.find(svc, "Characteristic", 0xae02));
     } catch (e) {
       this.wr = null;
       try { this.dev.gatt.disconnect(); } catch (_) {}    // cancel the pending connect on iPhone

@@ -291,11 +291,14 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.6";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.7";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
-const TESTED_VERSIONS = ["BR7701D-V311B031_23A_3", "BR7701D-V311B031_23A_4"];
+// 22A_3 = older Gate-BR-2V0 radar (FFF0 Bluetooth module). Checked 2026-12-21 against a log of the
+// original mini-program: same commands for pole type/length, fixation, person/vehicle, direction,
+// relay, near distance and widths. It reports no vehicle type / drop delay / BT auto-off, so those stay locked.
+const TESTED_VERSIONS = ["BR7701D-V311B031_23A_3", "BR7701D-V311B031_23A_4", "BR7701C-V200B025_22A_3"];
 // 未測版本仍可寫的欄位：這幾個用專屬指令，各版本韌體都有
 const SAFE_FIELDS = ["PoleType", "PoleLengthCm", "JudgeSwitch"];
 // ===================================
@@ -503,6 +506,7 @@ function parseConfig(text){
       case "Direction Ctrl": c.PassDirection = n(0); break;
       case "Judge Switch": c.JudgeSwitch = n(0); break;
       case "GateRelay Ctrl": c.RelayMode = n(0); break;
+      case "GateRelay Flag": c.RelayMode = n(0); break;       // Gate-BR-2V0 name for the same setting
       // 3V1 prints two values (the 2nd is auto-off); other families print one whose meaning is unknown
       case "BleSwitchFlag": c.BleAutoOff = v.length >= 2 ? n(1) : null; break;
       case "GateTimeParam": c.VehicleMs = n(0); c.DropDelayMs = n(1); break;
@@ -708,7 +712,8 @@ async function afterConnect(){
     w.textContent = `這台雷達的韌體版本（${v || "讀不到"}）還沒經過本 App 確認。為了安全，目前只開放讀取設定、道閘桿類型、桿長、人車區分、學習和目標圖，其他設定與進階設定先鎖住。請把畫面上的韌體版本告訴玄伍科技，確認後即可全部開放。`;
     link.onLog(`[App] 未確認的韌體版本 ${v}（${prompt}），已限制設定項目\n`, false);
   }
-  await link.send(`SetParas 10 2 ${Math.floor(Date.now() / 1000)}`);   // sync the radar clock, like the original app
+  // sync the radar clock, like the original app (2V0 answers Error -1 and its app does not send it)
+  if (prompt !== "Gate-BR-2V0") await link.send(`SetParas 10 2 ${Math.floor(Date.now() / 1000)}`);
   await readConfig(true);
   link.stage = "連線中待命";
 }

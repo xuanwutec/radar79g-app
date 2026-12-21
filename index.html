@@ -291,7 +291,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.3";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.4";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -351,28 +351,72 @@ class RadarLink {
         const list = await parent[all]();
         this.onLog(`[App] ${kind} 清單：${list.map(x => x.uuid).join(", ") || "（空的）"}\n`, false);
         const hit = list.find(x => String(x.uuid).toLowerCase().replace(/^0x/, "").includes(hex));
-        if (!hit) throw new Error(`清單裡沒有 ${hex}`);
+        if (!hit) { const e = new Error(`清單裡沒有 ${hex}`); e.notThere = true; throw e; }
         return hit;
       }]];
     let last;
     for (let round = 0; round < 2; round++) {
       for (const [how, f] of tries) {
         try { const r = await f(); if (round || how !== "128位元") this.onLog(`[App] ${hex} 用「${how}」找到\n`, false); return r; }
-        catch (e) { last = e; this.onLog(`[App] 找 ${hex}（${how}）失敗：${[e && e.name, e && e.message].filter(Boolean).join(" ") || e}\n`, false); }
+        catch (e) { last = e; this.onLog(`[App] 找 ${hex}（${how}）失敗：${[e && e.name, e && e.message].filter(Boolean).join(" ") || e}\n`, false); if (e && e.notThere) throw e; }
         if (!this.dev.gatt.connected) throw last;
       }
       await sleep(1000);
     }
     throw last;
   }
+  // Some radars (seen on 79G-Radar81599 via iPhone) have no AE30 service, only FFF0 / FE00 / 180A / 180F.
+  // Log what the module offers, then try each write+notify pair in FFF0 with a harmless read command.
+  async probeAlt(server){
+    const props = c => Object.entries(c.properties || {}).filter(([, v]) => v === true).map(([k]) => k).join("|") || "?";
+    const has = (x, h) => String(x.uuid).toLowerCase().includes(h);
+    const list = await server.getPrimaryServices();
+    const chars = new Map();
+    for (const sv of list) {
+      let cs = [];
+      try { cs = await sv.getCharacteristics(); } catch (e) { this.onLog(`[App] ${sv.uuid} 讀不到特徵：${e && e.message || e}\n`, false); }
+      chars.set(sv, cs);
+      this.onLog(`[App] 服務 ${sv.uuid}：${cs.map(c => `${c.uuid}(${props(c)})`).join(", ") || "（無）"}\n`, false);
+      if (has(sv, "180a")) for (const c of cs) {
+        try { const v = await c.readValue(); this.onLog(`[App]   ${c.uuid} = ${new TextDecoder().decode(v).replace(/\0/g, "")}\n`, false); } catch (e) {}
+      }
+    }
+    for (const sv of list.filter(x => has(x, "fff0"))) {
+      const cs = chars.get(sv) || [];
+      const nts = cs.filter(c => c.properties && (c.properties.notify || c.properties.indicate));
+      const ws = cs.filter(c => c.properties && (c.properties.write || c.properties.writeWithoutResponse));
+      for (const n of nts) for (const w of ws) {
+        let got = "";
+        const h = e => { got += new TextDecoder().decode(e.target.value); };
+        n.addEventListener("characteristicvaluechanged", h);
+        try {
+          await n.startNotifications();
+          const b = new TextEncoder().encode("GetSoftwareVersion\n");
+          await (w.properties.writeWithoutResponse && w.writeValueWithoutResponse ? w.writeValueWithoutResponse(b) : w.writeValue(b));
+          await sleep(1500);
+        } catch (e) { got += ` <錯誤 ${e && e.message || e}>`; }
+        n.removeEventListener("characteristicvaluechanged", h);
+        this.onLog(`[App] 試 寫${w.uuid} 收${n.uuid}：${JSON.stringify(got.slice(0, 120)) }\n`, false);
+        if (/VER:|:\/>|Done|Error -1/.test(got)) return { wr: w, nt: n };
+      }
+    }
+    const e = new Error("這台雷達的藍牙沒有 AE30 服務，FFF0 也沒有回應");
+    throw e;
+  }
   async open(){
-    this.upAt = 0;
+    this.upAt = 0; this.alt = false;
     let server, svc, nt;
     try {
       server = await this.step("藍牙連線", 12000, this.dev.gatt.connect());
-      svc = await this.step("尋找服務", 15000, this.find(server, "Service", 0xae30));
-      this.wr = await this.step("尋找特徵", 10000, this.find(svc, "Characteristic", 0xae01));
-      nt = await this.step("尋找特徵", 10000, this.find(svc, "Characteristic", 0xae02));
+      try { svc = await this.step("尋找服務", 15000, this.find(server, "Service", 0xae30)); }
+      catch (e) { if (!e || !e.notThere) throw e; }
+      if (svc) {
+        this.wr = await this.step("尋找特徵", 10000, this.find(svc, "Characteristic", 0xae01));
+        nt = await this.step("尋找特徵", 10000, this.find(svc, "Characteristic", 0xae02));
+      } else {
+        ({ wr: this.wr, nt } = await this.step("嘗試其他藍牙模組", 30000, this.probeAlt(server)));
+        this.alt = true;
+      }
     } catch (e) {
       this.wr = null;
       try { this.dev.gatt.disconnect(); } catch (_) {}    // cancel the pending connect on iPhone
@@ -383,7 +427,8 @@ class RadarLink {
     const pr = this.wr.properties || {};
     this.noRsp = !!this.wr.writeValueWithoutResponse && pr.writeWithoutResponse !== false;
     this.onLog(`[App] 已連線 ${this.dev.name || ""}（${IS_IOS ? "iPhone" : "Android/電腦"}，寫入方式 ${this.noRsp ? "免回應" : "一般"}）\n`, false);
-    nt.addEventListener("characteristicvaluechanged", e => {
+    // one shared handler: re-adding the same function after a reconnect does not double the output
+    this._onVal = this._onVal || (e => {
       if (this.onRaw) { this.onRaw(new Uint8Array(e.target.value.buffer, e.target.value.byteOffset, e.target.value.byteLength)); if (this.wake) this.wake(); return; }
       const s = new TextDecoder().decode(e.target.value);
       this.buf += s;
@@ -392,6 +437,7 @@ class RadarLink {
       if (this.ev.includes("[Learn] Finish")) { this.learnDone++; this.ev = ""; }
       if (this.wake) this.wake();
     });
+    nt.addEventListener("characteristicvaluechanged", this._onVal);
     await this.step("開啟通知", 8000, nt.startNotifications());
     await sleep(400);      // the radar answers the subscribe with "Error -1" + prompt; let it pass
     this.buf = "";
@@ -997,6 +1043,10 @@ function otaShow(text, pct, sub, title){
 }
 async function upgradeFirmware(){
   const fw = FIRMWARES[0];
+  if (link.alt) {
+    await dialog("不能升級", "這台雷達用的是另一種藍牙模組（不是 AE30），App 的韌體升級還沒在這種模組上確認過，先不開放。", { cancel: false });
+    return;
+  }
   if (radarInfo.prompt !== fw.family || !radarInfo.ver.startsWith("BR7701D-V311")) {
     await dialog("不能升級", `這台雷達（${radarInfo.ver || "?"}，${radarInfo.prompt || "?"}）不是 3V1 系列，內建的 ${fw.ver} 不適用。刷錯會讓雷達無法開機。`, { cancel: false });
     return;

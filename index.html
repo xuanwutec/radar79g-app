@@ -143,9 +143,14 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
       <div class="label">固定方式 <span class="hint">背對雷達，桿子往哪一邊伸出</span></div>
       <div class="seg" data-field="Fixation" data-options='[[1,"左"],[2,"右"]]'></div>
     </div>
-    <div class="row">
+    <div class="row" data-opt="hide-if-missing">
       <div class="label">過車類型</div>
       <div class="seg" data-field="VehicleMs" data-options='[[1500,"小型車"],[1800,"混合"],[3000,"大型車"]]'></div>
+    </div>
+    <!-- older Gate-BR-2V0 radars: vehicle type and delayed drop are one value (a hold time) -->
+    <div class="row" data-opt="show-if-present">
+      <div class="label">過車保持時間（延遲落桿） <span class="hint">小型車 0.5 秒、混合 1 秒、大型車 3 秒</span></div>
+      <div class="stepper" data-field="HoldMs" data-min="500" data-max="10000" data-step="500" data-scale="1000" data-dp="1" data-unit=" 秒"></div>
     </div>
     <div class="row">
       <div class="label">人車區分 <span class="hint">開啟後偵測到人會亮黃燈</span></div>
@@ -186,7 +191,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
         <div class="label">繼電器狀態</div>
         <div class="seg" data-field="RelayMode" data-options='[[0,"常開"],[1,"常閉"]]'></div>
       </div>
-      <div class="row">
+      <div class="row" data-opt="hide-if-missing">
         <div class="label">延遲落桿時間</div>
         <div class="stepper" data-field="DropDelayMs" data-min="0" data-max="10000" data-step="500" data-scale="1000" data-dp="1" data-unit=" 秒"></div>
       </div>
@@ -291,7 +296,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.7";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.8";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -510,6 +515,11 @@ function parseConfig(text){
       // 3V1 prints two values (the 2nd is auto-off); other families print one whose meaning is unknown
       case "BleSwitchFlag": c.BleAutoOff = v.length >= 2 ? n(1) : null; break;
       case "GateTimeParam": c.VehicleMs = n(0); c.DropDelayMs = n(1); break;
+      // Gate-BR-2V0 only: 4th value is the hold time in radar frames (8 = 0.5 s small car, 14 = 1 s mixed,
+      // 40 = 3 s large car, 54 = 4 s; confirmed with the original mini-program 2026-12-21)
+      case "Sensitive Info":
+        if (radarInfo.prompt === "Gate-BR-2V0" && v.length >= 4 && n(3) != null) { c.SensPrefix = v.slice(0, 3).join(" "); c.HoldMs = framesToMs(n(3)); }
+        break;
       case "YLimit Width": c.NearCm = n(0); break;
       case "Left Width": c.LeftWidthCm = n(0); break;
       case "Right Width": c.RightWidthCm = n(0); break;
@@ -518,12 +528,17 @@ function parseConfig(text){
   }
   return c;
 }
+// 2V0 hold time: radar frames <-> milliseconds, on a 0.5 s grid (about 13.4 frames per second)
+const HOLD_TABLE = { 500: 8, 1000: 14, 3000: 40, 4000: 54, 5000: 67 };   // values the original app sends
+const msToFrames = ms => HOLD_TABLE[ms] || Math.round(ms / 1000 * 13.4);
+const framesToMs = f => Math.max(500, Math.round(f / 13.4 * 2) * 500);
 // pole type and length first: the radar recalculates widths when they change
 const FIELDS = [
   ["PoleType", "道閘桿類型", v => `SetGatePoleType ${v}`],
   ["PoleLengthCm", "桿長", v => `SetPoleLength ${v}`],
   ["Fixation", "固定方式", v => `SimpleCfgCommon 6 2 ${v}`],
   ["VehicleMs", "過車類型", v => `SimpleCfgCommon 7 2 ${v}`],
+  ["HoldMs", "過車保持時間", v => `SetDetSensitivity ${(current && current.SensPrefix) || "1 1 2"} ${msToFrames(v)}`],
   ["JudgeSwitch", "人車區分", v => `SetJudgeTarActive ${v}`],
   ["PassDirection", "行車方向", v => `SetPassDirection ${v}`, true],
   ["RelayMode", "繼電器狀態", v => `SetGateGPIOCtrl ${v}`, true],
@@ -652,6 +667,11 @@ function refresh(){
     const lk = ready && fieldLocked(st.dataset.field);
     st.querySelectorAll("button").forEach(b => b.disabled = !ready || lk);
     if (st._range) { st._range.disabled = !ready || lk; if (v != null) st._range.value = v; }
+  });
+  // rows that only some radar generations have
+  document.querySelectorAll(".row[data-opt]").forEach(row => {
+    const el = row.querySelector("[data-field]"), has = !!current && current[el.dataset.field] != null;
+    row.classList.toggle("hidden", row.dataset.opt === "show-if-present" ? !has : (!!current && !has));
   });
   const changes = current && draft ? diffConfig(current, draft) : [];
   $("btnSave").disabled = !ready || changes.length === 0;

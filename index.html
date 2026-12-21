@@ -291,7 +291,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.1";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.2";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -305,6 +305,8 @@ const uuid16 = n => `0000${n.toString(16).padStart(4, "0")}-0000-1000-8000-00805
 const SVC = uuid16(0xae30), CH_WRITE = uuid16(0xae01), CH_NOTIFY = uuid16(0xae02);
 const PROMPT_RX = /\S+:\/>\s*$/;
 const $ = id => document.getElementById(id);
+const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+let connecting = false;
 
 // ---------- radar link over Web Bluetooth ----------
 class RadarLink {
@@ -313,7 +315,12 @@ class RadarLink {
   use(dev){
     if (this.dev === dev) return;
     this.dev = dev;
-    dev.addEventListener("gattserverdisconnected", () => { this.wr = null; this.onDisconnect(); });
+    dev.addEventListener("gattserverdisconnected", () => {
+      this.wr = null;
+      const up = this.upAt ? ((Date.now() - this.upAt) / 1000).toFixed(1) : "?";
+      this.onLog(`[App] 藍牙斷線（步驟：${this.stage || "?"}，連上 ${up} 秒）\n`, false);
+      this.onDisconnect();
+    });
   }
   async choose(all = false){
     this.stage = "選擇裝置";
@@ -323,14 +330,32 @@ class RadarLink {
       : { filters: [{ namePrefix: "79G" }, { services: [SVC] }], optionalServices: [SVC] });
     const d = this.dev; this.dev = null; this.use(d);
   }
+  // iPhone never gives up on a connect or GATT request by itself, so every step gets a time limit;
+  // otherwise a radar that is out of range leaves the app stuck with every button greyed out
+  async step(name, ms, p){
+    this.stage = name;
+    let t;
+    try { return await Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`逾時（${name}）`)), ms); })]); }
+    finally { clearTimeout(t); }
+  }
   async open(){
-    this.stage = "藍牙連線";
-    const server = await this.dev.gatt.connect();
-    this.stage = "尋找服務";
-    const svc = await server.getPrimaryService(SVC);
-    this.stage = "尋找特徵";
-    this.wr = await svc.getCharacteristic(CH_WRITE);
-    const nt = await svc.getCharacteristic(CH_NOTIFY);
+    this.upAt = 0;
+    let server, svc, nt;
+    try {
+      server = await this.step("藍牙連線", 12000, this.dev.gatt.connect());
+      svc = await this.step("尋找服務", 8000, server.getPrimaryService(SVC));
+      this.wr = await this.step("尋找特徵", 8000, svc.getCharacteristic(CH_WRITE));
+      nt = await this.step("尋找特徵", 8000, svc.getCharacteristic(CH_NOTIFY));
+    } catch (e) {
+      this.wr = null;
+      try { this.dev.gatt.disconnect(); } catch (_) {}    // cancel the pending connect on iPhone
+      throw e;
+    }
+    this.upAt = Date.now();
+    // AE01 only allows "write without response"; use it whenever the browser offers it
+    const pr = this.wr.properties || {};
+    this.noRsp = !!this.wr.writeValueWithoutResponse && pr.writeWithoutResponse !== false;
+    this.onLog(`[App] 已連線 ${this.dev.name || ""}（${IS_IOS ? "iPhone" : "Android/電腦"}，寫入方式 ${this.noRsp ? "免回應" : "一般"}）\n`, false);
     nt.addEventListener("characteristicvaluechanged", e => {
       if (this.onRaw) { this.onRaw(new Uint8Array(e.target.value.buffer, e.target.value.byteOffset, e.target.value.byteLength)); if (this.wake) this.wake(); return; }
       const s = new TextDecoder().decode(e.target.value);
@@ -340,8 +365,7 @@ class RadarLink {
       if (this.ev.includes("[Learn] Finish")) { this.learnDone++; this.ev = ""; }
       if (this.wake) this.wake();
     });
-    this.stage = "開啟通知";
-    await nt.startNotifications();
+    await this.step("開啟通知", 8000, nt.startNotifications());
     await sleep(400);      // the radar answers the subscribe with "Error -1" + prompt; let it pass
     this.buf = "";
   }
@@ -366,7 +390,7 @@ class RadarLink {
   // "SimpleCfgCommon 2 2 20" failed now and then. Fall back to small paced chunks only if the
   // phone refuses the long write.
   async _write(bytes){
-    const w = b => this.wr.writeValueWithoutResponse ? this.wr.writeValueWithoutResponse(b) : this.wr.writeValue(b);
+    const w = b => this.noRsp ? this.wr.writeValueWithoutResponse(b) : this.wr.writeValue(b);
     try { await w(bytes); return; } catch (e) { if (bytes.length <= 20) throw e; }
     for (let i = 0; i < bytes.length; i += 20) { await w(bytes.slice(i, i + 20)); await sleep(40); }
   }
@@ -457,7 +481,7 @@ link.onLog = (s, tx) => {
 let userClosing = false, reconnecting = false, lostLink = false;
 link.onDisconnect = () => {
   if (streaming) { streaming = false; busy = false; link.onStream = null; }
-  if (restarting || otaRunning || reconnecting) return;
+  if (restarting || otaRunning || reconnecting || connecting) return;
   if (userClosing) { userClosing = false; return; }
   autoReconnect();
 };
@@ -467,9 +491,10 @@ async function autoReconnect(){
   const pending = current && draft ? diffConfig(current, draft).map(c => c.key) : [];
   const keep = draft ? { ...draft } : null;
   try {
-    for (let i = 1; i <= 8 && !link.connected; i++) {
-      setStatus(`藍牙斷線，自動重新連線中…（第 ${i} 次）`);
-      try { await link.open(); } catch (e) { await sleep(2500); }
+    await sleep(IS_IOS ? 1500 : 300);     // iPhone needs a moment before it will connect again
+    for (let i = 1; i <= 5 && !link.connected; i++) {
+      setStatus(`藍牙斷線，自動重新連線中…（第 ${i} 次，共 5 次）`);
+      try { await link.open(); } catch (e) { link.onLog(`[App] 重新連線失敗 [${link.stage}] ${e && e.message || e}\n`, false); await sleep(2500); }
     }
     if (!link.connected) throw new Error("連不上");
     await afterConnect();
@@ -478,7 +503,7 @@ async function autoReconnect(){
     link.onLog("[App] 斷線後自動重新連線成功\n", false);
   } catch (e) {
     lostLink = true;
-    setStatus("藍牙斷線，自動重新連線失敗。請靠近雷達後按「連接雷達」。", "err");
+    setStatus("藍牙斷線，自動重新連線失敗。請靠近雷達後按「連接雷達」。若一直斷線，請打開最下面的「通訊紀錄」截圖給玄伍科技。", "err");
   } finally { reconnecting = false; busy = false; refresh(); }
 }
 
@@ -571,8 +596,6 @@ function refresh(){
 
 // ---------- actions ----------
 // iPhone (Bluefy): the name/service filter lists nothing there, so the one button shows every nearby device
-const IS_IOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
-let connecting = false;
 async function connect(){
   if (link.connected) { userClosing = true; link.close(); current = draft = null; $("devInfo").classList.add("hidden"); $("verWarn").classList.add("hidden"); setStatus("已中斷連線。"); refresh(); return; }
   busy = true; connecting = true; refresh();
@@ -614,6 +637,7 @@ async function afterConnect(){
   }
   await link.send(`SetParas 10 2 ${Math.floor(Date.now() / 1000)}`);   // sync the radar clock, like the original app
   await readConfig(true);
+  link.stage = "連線中待命";
 }
 
 async function readConfig(inner){

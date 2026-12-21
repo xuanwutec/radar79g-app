@@ -207,7 +207,20 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
         <div class="label">右側檢測寬度</div>
         <div class="stepper" data-field="RightWidthCm" data-min="10" data-max="150" data-step="10" data-scale="1" data-dp="0" data-unit=" 公分"></div>
       </div>
-      <div class="row">
+      <!-- older Gate-BR-2V0 radars only -->
+      <div class="row" data-opt="show-if-present">
+        <div class="label">左側不檢測區域寬度</div>
+        <div class="stepper" data-field="NoDetLeftCm" data-min="0" data-max="100" data-step="10" data-scale="1" data-dp="0" data-unit=" 公分"></div>
+      </div>
+      <div class="row" data-opt="show-if-present">
+        <div class="label">右側不檢測區域寬度</div>
+        <div class="stepper" data-field="NoDetRightCm" data-min="0" data-max="100" data-step="10" data-scale="1" data-dp="0" data-unit=" 公分"></div>
+      </div>
+      <div class="row" data-opt="show-if-present">
+        <div class="label">單邊點亮開關</div>
+        <div class="seg" data-field="OneSide" data-options='[[0,"關閉"],[1,"開啟"]]'></div>
+      </div>
+      <div class="row" data-opt="hide-if-missing">
         <div class="label">藍牙自動關閉 <span class="hint">開啟後要斷電再上電才連得上</span></div>
         <div class="seg" data-field="BleAutoOff" data-options='[[0,"關閉"],[1,"開啟"]]'></div>
       </div>
@@ -296,7 +309,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.8";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.9";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -517,6 +530,14 @@ function parseConfig(text){
       case "GateTimeParam": c.VehicleMs = n(0); c.DropDelayMs = n(1); break;
       // Gate-BR-2V0 only: 4th value is the hold time in radar frames (8 = 0.5 s small car, 14 = 1 s mixed,
       // 40 = 3 s large car, 54 = 4 s; confirmed with the original mini-program 2026-12-21)
+      // Gate-BR-2V0 only. "Set Mid Width: x L R" = left/right no-detect width (the radar mirrors them
+      // when the fixation side changes); "OneSideDetect: on a b" = 單邊點亮開關 (a b kept as read)
+      case "Set Mid Width":
+        if (radarInfo.prompt === "Gate-BR-2V0" && v.length >= 3) { c.NoDetLeftCm = n(1); c.NoDetRightCm = n(2); }
+        break;
+      case "OneSideDetect":
+        if (radarInfo.prompt === "Gate-BR-2V0" && v.length >= 3) { c.OneSide = n(0); c.OneSideRest = v.slice(1).join(" "); }
+        break;
       case "Sensitive Info":
         if (radarInfo.prompt === "Gate-BR-2V0" && v.length >= 4 && n(3) != null) { c.SensPrefix = v.slice(0, 3).join(" "); c.HoldMs = framesToMs(n(3)); }
         break;
@@ -547,6 +568,10 @@ const FIELDS = [
   ["LeftWidthCm", "左側檢測寬度", v => `SimpleCfgCommon 4 2 1 ${v}`, true],
   ["RightWidthCm", "右側檢測寬度", v => `SimpleCfgCommon 4 2 2 ${v}`, true],
   ["BleAutoOff", "藍牙自動關閉", v => `SetParas 4 2 ${v}`, true],
+  // 2V0: one command sets both sides, so each sends the other side's value from the draft
+  ["NoDetLeftCm", "左側不檢測區域寬度", v => `SetLRNoDetectWidth 1 ${v} ${draft.NoDetRightCm}`, true],
+  ["NoDetRightCm", "右側不檢測區域寬度", v => `SetLRNoDetectWidth 1 ${draft.NoDetLeftCm} ${v}`, true],
+  ["OneSide", "單邊點亮開關", v => `SimpleCfgCommon 16 2 ${v} ${(current && current.OneSideRest) || "1000 60"}`, true],
 ];
 function diffConfig(from, to){
   return FIELDS.filter(([k]) => to[k] != null && from[k] !== to[k] && !fieldLocked(k))

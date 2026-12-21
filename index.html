@@ -291,7 +291,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.4";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v2.5";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -541,6 +541,9 @@ let radarInfo = { sn: "", ver: "", name: "", tested: true };
 // a field is locked when this firmware is untested (except the safe ones) or the radar did not report it
 function fieldLocked(k){
   if (!radarInfo.tested && !SAFE_FIELDS.includes(k)) return true;
+  // older radars (e.g. 22A_3 / Gate-BR-2V0 printed "Pole Length: 50") may use another unit:
+  // on an untested firmware only allow the pole length when it reads like centimetres
+  if (!radarInfo.tested && k === "PoleLengthCm" && current && current[k] != null && (current[k] < 100 || current[k] > 600)) return true;
   return !current || current[k] == null;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));

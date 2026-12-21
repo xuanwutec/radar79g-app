@@ -216,7 +216,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
         <div class="label">右側不檢測區域寬度</div>
         <div class="stepper" data-field="NoDetRightCm" data-min="0" data-max="100" data-step="10" data-scale="1" data-dp="0" data-unit=" 公分"></div>
       </div>
-      <div class="row" data-opt="show-if-present">
+      <div class="row" data-opt="show-if-2v0">
         <div class="label">單邊點亮開關</div>
         <div class="seg" data-field="OneSide" data-options='[[0,"關閉"],[1,"開啟"]]'></div>
       </div>
@@ -309,7 +309,7 @@ dialog input:focus{outline:2px solid var(--accent);outline-offset:1px}
 <script>
 "use strict";
 // ===== Settings you may change =====
-const APP_VERSION = "v2.9";          // App 版本號：每次上線改版都要加
+const APP_VERSION = "v3.0";          // App 版本號：每次上線改版都要加
 const INSTALLER_PIN = "8888";        // 安裝人員密碼（進階設定）
 // 已確認可用的韌體版本（GetSoftwareVersion 的 VER:）。其他版本只開放安全的基本功能。
 // 23A_3 實機測過；23A_4 為同系列，以韌體檔比對確認指令與設定格式相同。
@@ -585,6 +585,10 @@ let radarInfo = { sn: "", ver: "", name: "", tested: true };
 // a field is locked when this firmware is untested (except the safe ones) or the radar did not report it
 function fieldLocked(k){
   if (!radarInfo.tested && !SAFE_FIELDS.includes(k)) return true;
+  // iPhone gets at most ~182 bytes per Bluetooth packet; the 2V0 radar's module drops the rest of
+  // a longer line batch, which always cuts off these two values. They are plain on/off switches, so
+  // let them be set even when the current state could not be read.
+  if (current && radarInfo.prompt === "Gate-BR-2V0" && (k === "JudgeSwitch" || k === "OneSide")) return false;
   return !current || current[k] == null;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -654,6 +658,10 @@ function buildControls(){
       b.onclick = () => { if (!draft) return; draft[f] = val; refresh(); };
       seg.appendChild(b);
     });
+    const note = document.createElement("div");
+    note.className = "note hidden"; note.style.marginTop = "4px";
+    note.textContent = "讀不到目前狀態（iPhone 藍牙封包較小，這行被截掉），請直接選擇後儲存。";
+    seg.after(note); seg._note = note;
   });
   document.querySelectorAll(".stepper[data-field]").forEach(st => {
     const f = st.dataset.field, min = +st.dataset.min, max = +st.dataset.max, step = +st.dataset.step;
@@ -685,6 +693,7 @@ function refresh(){
     const v = draft ? draft[seg.dataset.field] : null;
     const lk = ready && fieldLocked(seg.dataset.field);
     seg.querySelectorAll("button").forEach(b => { b.setAttribute("aria-pressed", String(v != null && +b.dataset.val === v)); b.disabled = !ready || lk; });
+    if (seg._note) seg._note.classList.toggle("hidden", !(ready && !lk && current && current[seg.dataset.field] == null));
   });
   document.querySelectorAll(".stepper[data-field]").forEach(st => {
     const v = draft ? draft[st.dataset.field] : null;
@@ -696,7 +705,9 @@ function refresh(){
   // rows that only some radar generations have
   document.querySelectorAll(".row[data-opt]").forEach(row => {
     const el = row.querySelector("[data-field]"), has = !!current && current[el.dataset.field] != null;
-    row.classList.toggle("hidden", row.dataset.opt === "show-if-present" ? !has : (!!current && !has));
+    const opt = row.dataset.opt;
+    row.classList.toggle("hidden", opt === "show-if-2v0" ? !(current && radarInfo.prompt === "Gate-BR-2V0")
+      : opt === "show-if-present" ? !has : (!!current && !has));
   });
   const changes = current && draft ? diffConfig(current, draft) : [];
   $("btnSave").disabled = !ready || changes.length === 0;
